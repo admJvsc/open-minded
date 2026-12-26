@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EEG Model</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a33;
+      --text: #e6ecff;
+      --muted: #93a4d4;
+      --grid: rgba(147, 164, 212, 0.14);
+      --accent: #4cc9f0;
+      --event: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .wrap {
+      padding: 12px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-size: 13px;
+    }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 6px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .meta { color: var(--muted); }
+    canvas {
+      width: 100%;
+      height: 360px;
+      display: block;
+      background: var(--panel);
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="toolbar">
+      <div class="controls">
+        <button id="toggleBtn" type="button">Pauza</button>
+        <button id="regenBtn" type="button">Nowy przebieg</button>
+        <label class="meta">Skala:
+          <select id="scaleSel">
+            <option value="120" selected>±120 µV</option>
+            <option value="200">±200 µV</option>
+            <option value="80">±80 µV</option>
+          </select>
+        </label>
+      </div>
+      <div class="meta" id="status">Ładowanie EEG...</div>
+    </div>
+    <canvas id="eegCanvas"></canvas>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("eegCanvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const scaleSel = document.getElementById("scaleSel");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const regenBtn = document.getElementById("regenBtn");
+
+    let eeg = null;
+    let playing = true;
+    let offsetSamples = 0;
+    let seed = 42;
+
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    async function loadData() {
+      const res = await fetch(`/api/eeg?duration_s=6&sfreq=250&seed=${seed}`);
+      eeg = await res.json();
+      const chCount = Object.keys(eeg.channels).length;
+      statusEl.textContent = `${chCount} kanałów · ${eeg.sfreq} Hz · ${eeg.unit}`;
+    }
+
+    function draw() {
+      const rect = canvas.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      ctx.clearRect(0, 0, w, h);
+
+      if (!eeg) return;
+
+      const names = Object.keys(eeg.channels);
+      const nCh = names.length;
+      const rowH = h / nCh;
+      const scaleUv = Number(scaleSel.value);
+      const leftPad = 56;
+      const plotW = Math.max(10, w - leftPad - 12);
+
+      // Siatka pionowa (co 1 s)
+      const duration = eeg.times_s[eeg.times_s.length - 1] || 6;
+      ctx.strokeStyle = "rgba(147, 164, 212, 0.14)";
+      ctx.lineWidth = 1;
+      for (let s = 0; s <= duration; s += 1) {
+        const x = leftPad + (s / duration) * plotW;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+
+      // Markery zdarzeń
+      for (const ev of eeg.events || []) {
+        const x = leftPad + (ev.time_s / duration) * plotW;
+        ctx.strokeStyle = "rgba(255, 107, 107, 0.65)";
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+        ctx.fillStyle = "#ff8787";
+        ctx.font = "11px system-ui, sans-serif";
+        ctx.fillText(ev.label, x + 4, 14);
+      }
+
+      // Kanały
+      names.forEach((name, idx) => {
+        const arr = eeg.channels[name];
+        const len = arr.length;
+        const centerY = rowH * idx + rowH / 2;
+
+        ctx.fillStyle = "#93a4d4";
+        ctx.font = "12px monospace";
+        ctx.fillText(name, 10, centerY + 4);
+
+        ctx.strokeStyle = "#4cc9f0";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+
+        for (let i = 0; i < len; i++) {
+          const sample = arr[(i + offsetSamples) % len];
+          const norm = Math.max(-1, Math.min(1, sample / scaleUv));
+          const x = leftPad + (i / (len - 1)) * plotW;
+          const y = centerY - norm * (rowH * 0.42);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      });
+
+      if (playing) {
+        offsetSamples = (offsetSamples + 2) % eeg.times_s.length;
+      }
+      requestAnimationFrame(draw);
+    }
+
+    toggleBtn.addEventListener("click", () => {
+      playing = !playing;
+      toggleBtn.textContent = playing ? "Pauza" : "Start";
+    });
+    regenBtn.addEventListener("click", async () => {
+      seed += 1;
+      await loadData();
+    });
+    window.addEventListener("resize", resizeCanvas);
+
+    (async () => {
+      resizeCanvas();
+      await loadData();
+      requestAnimationFrame(draw);
+    })();
+  </script>
+</body>
+</html>
