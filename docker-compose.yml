@@ -1,0 +1,7 @@
+services:
+  eeg-widget:
+    build: .
+    container_name: open-minded
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
