@@ -31,3 +31,6 @@ variable "repo_url" {
   default     = ""
   description = ""
 }
+
+variable "alert_email" { type = string }
+

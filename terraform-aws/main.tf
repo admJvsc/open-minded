@@ -85,7 +85,7 @@ resource "aws_security_group" "ec2" {
   }
 }
 
-# Instancja EC2 t2.micro
+# Instancja EC2 t3.micro
 resource "aws_instance" "eeg" {
   ami                    = data.aws_ami.al2023.id
   instance_type          = var.instance_type
@@ -147,5 +147,31 @@ resource "aws_lb_listener" "http" {
   default_action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.eeg.arn
+  }
+}
+
+resource "aws_sns_topic" "alerts" {
+  name = "${var.project_name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+resource "aws_cloudwatch_metric_alarm" "unhealthy" {
+  alarm_name          = "${var.project_name}-unhealthy"
+  namespace           = "AWS/ApplicationELB"
+  metric_name         = "UnHealthyHostCount"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 3
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  dimensions = {
+    LoadBalancer = aws_lb.eeg.arn_suffix
+    TargetGroup  = aws_lb_target_group.eeg.arn_suffix
   }
 }

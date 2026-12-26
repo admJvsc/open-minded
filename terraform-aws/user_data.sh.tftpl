@@ -30,53 +30,58 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 EOF
 
   cat <<'EOF' > app/main.py
+import io, tempfile
 from pathlib import Path
+import mne
 import numpy as np
-from fastapi import FastAPI, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from matplotlib.figure import Figure
+from fastapi import File, HTTPException, UploadFile
+from fastapi.responses import Response
 
-app = FastAPI(title="EEG Model Embed Service")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
-STATIC_DIR = Path(__file__).parent / "static"
+BANDS = {"delta": (1, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 30)}
+READERS = {".edf": mne.io.read_raw_edf, ".bdf": mne.io.read_raw_bdf}
+MAX_BYTES = 20 * 1024 * 1024
+MONTAGE = mne.channels.make_standard_montage("standard_1005")
+KNOWN = {n.lower() for n in MONTAGE.ch_names}
 
-@app.get("/api/eeg")
-def get_eeg(duration_s: float = Query(6.0, ge=1.0, le=30.0), sfreq: int = Query(250, ge=50, le=1000), seed: int = Query(42)):
-    rng = np.random.default_rng(seed)
-    t = np.linspace(0, duration_s, int(duration_s * sfreq), endpoint=False)
-    channels = ["Fp1", "Fp2", "C3", "C4", "O1", "O2"]
-    signals = {}
-    for idx, ch in enumerate(channels):
-        phase = idx * 0.65
-        alpha_amp = 38.0 if ch.startswith("O") else 16.0
-        sig = (
-            18.0 * np.sin(2 * np.pi * 2.0 * t + phase)
-            + 12.0 * np.sin(2 * np.pi * 6.0 * t + phase * 1.3)
-            + alpha_amp * np.sin(2 * np.pi * 10.5 * t + phase * 0.7)
-            + 6.0 * np.sin(2 * np.pi * 20.0 * t + phase * 1.9)
-            + rng.normal(0.0, 5.0, size=t.shape)
-        )
-        if ch in ("Fp1", "Fp2"):
-            for blink_t in (1.7, 4.4):
-                sig += 95.0 * np.exp(-0.5 * ((t - blink_t) / 0.11) ** 2)
-        signals[ch] = np.round(sig, 2).tolist()
-    return JSONResponse({
-        "sfreq": sfreq,
-        "unit": "uV",
-        "times_s": np.round(t, 4).tolist(),
-        "channels": signals,
-        "events": [{"time_s": 1.7, "label": "Blink"}, {"time_s": 3.0, "label": "Eyes Closed"}, {"time_s": 4.4, "label": "Blink"}],
-    })
+def clean(name):
+    return name.replace("EEG ", "").replace("-REF", "").replace("-LE", "").strip(" .")
 
-@app.get("/embed")
-def embed_view():
-    resp = FileResponse(STATIC_DIR / "embed.html")
-    resp.headers["Content-Security-Policy"] = "frame-ancestors *"
-    return resp
+@app.post("/api/topomap")
+def topomap(file: UploadFile = File(...), band: str = "alpha"):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in READERS or band not in BANDS:
+        raise HTTPException(400, "Obsługiwane: EDF/BDF; delta, theta, alpha, beta")
+    data = file.file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "Plik za duży")
 
-@app.get("/health")
-def health():
-    return {"status": "ok"}
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:  # znika po analizie
+        tmp.write(data)
+        tmp.flush()
+        try:
+            raw = READERS[suffix](tmp.name, preload=False, verbose="error")
+            raw.rename_channels(clean)
+            picks = [c for c in raw.ch_names if c.lower() in KNOWN]
+            if len(picks) < 4:
+                raise ValueError("za mało elektrod")
+            raw.pick(picks).crop(tmax=min(60, raw.times[-1])).load_data()
+            raw.set_montage(MONTAGE, match_case=False)
+            psd = raw.compute_psd(fmin=1, fmax=30, verbose="error")
+        except Exception:
+            raise HTTPException(422, "Nie udało się odczytać EEG")
+
+    lo, hi = BANDS[band]
+    mask = (psd.freqs >= lo) & (psd.freqs < hi)
+    power = 10 * np.log10(psd.get_data()[:, mask].mean(axis=1) * 1e12 + 1e-20)
+
+    fig = Figure(figsize=(4, 4))
+    ax = fig.subplots()
+    im, _ = mne.viz.plot_topomap(power, raw.info, axes=ax, show=False)
+    fig.colorbar(im, ax=ax, label="dB")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    return Response(buf.getvalue(), media_type="image/png")
 EOF
 
   cat <<'EOF' > app/static/embed.html
@@ -88,53 +93,126 @@ EOF
   <title>EEG Model</title>
   <style>
     body { margin: 0; background: #0b1020; color: #e6ecff; font-family: system-ui, sans-serif; }
-    .wrap { padding: 12px; }
+    .wrap { padding: 12px; max-width: 900px; margin: 0 auto; }
+    .muted { font-size: 13px; color: #93a4d4; margin: 0 0 8px; }
     canvas { width: 100%; height: 360px; display: block; background: #121a33; border-radius: 10px; }
+    form { margin-top: 16px; padding: 12px; background: #121a33; border-radius: 10px; display: grid; gap: 10px; }
+    select, button, input { font: inherit; color: inherit; }
+    select, button { background: #0b1020; border: 1px solid #4cc9f0; border-radius: 6px; padding: 6px 10px; }
+    button:disabled { opacity: 0.5; }
+    #map { display: block; max-width: 100%; margin: 12px auto 0; background: #fff; border-radius: 10px; }
+    #map[hidden] { display: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div id="status" style="margin-bottom:8px;font-size:13px;color:#93a4d4;">Ładowanie EEG...</div>
+    <p id="status" class="muted">Ładowanie EEG...</p>
     <canvas id="eegCanvas"></canvas>
+
+    <form id="uploadForm">
+      <strong>Mapa aktywności z własnego pliku (EDF/BDF, do 20 MB)</strong>
+      <input type="file" name="file" accept=".edf,.bdf" required />
+      <label>Pasmo:
+        <select id="band">
+          <option value="delta">delta (1–4 Hz)</option>
+          <option value="theta">theta (4–8 Hz)</option>
+          <option value="alpha" selected>alpha (8–13 Hz)</option>
+          <option value="beta">beta (13–30 Hz)</option>
+        </select>
+      </label>
+      <label class="muted">
+        <input type="checkbox" required />
+        Zgadzam się na przesłanie i analizę mojego EEG (dane o zdrowiu). Plik nie jest zachowywany po analizie.
+      </label>
+      <button id="send" type="submit">Pokaż mapę</button>
+      <p id="message" class="muted" role="status">To wizualizacja, nie narzędzie diagnostyczne.</p>
+    </form>
+    <img id="map" alt="Mapa topograficzna mocy EEG" hidden />
   </div>
+
   <script>
     const canvas = document.getElementById("eegCanvas");
     const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
     let eeg = null, offset = 0;
+
     async function init() {
-      const res = await fetch("/api/eeg?duration_s=6&sfreq=250&seed=42");
-      eeg = await res.json();
-      const chCount = Object.keys(eeg.channels).length;
-      document.getElementById("status").textContent =
-        chCount + " kanałów · " + eeg.sfreq + " Hz · " + eeg.unit;
-      requestAnimationFrame(draw);
+      try {
+        const res = await fetch("/api/eeg?duration_s=6&sfreq=250&seed=42");
+        if (!res.ok) throw new Error();
+        eeg = await res.json();
+        statusEl.textContent = "Dane demonstracyjne (syntetyczne): " +
+          Object.keys(eeg.channels).length + " kanałów · " + eeg.sfreq + " Hz · " + eeg.unit;
+        requestAnimationFrame(draw);
+      } catch (e) {
+        statusEl.textContent = "Nie udało się wczytać danych demonstracyjnych.";
+      }
     }
+
     function draw() {
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth, h = canvas.clientHeight;
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr); canvas.height = Math.floor(h * dpr);
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
-      if (eeg) {
-        const names = Object.keys(eeg.channels), rowH = h / names.length;
-        names.forEach((name, idx) => {
-          const arr = eeg.channels[name], cy = rowH * idx + rowH / 2;
-          ctx.fillStyle = "#93a4d4"; ctx.font = "12px monospace"; ctx.fillText(name, 10, cy + 4);
-          ctx.strokeStyle = "#4cc9f0"; ctx.lineWidth = 1.4; ctx.beginPath();
-          for (let i = 0; i < arr.length; i++) {
-            const v = Math.max(-1, Math.min(1, arr[(i + offset) % arr.length] / 120));
-            const x = 56 + (i / (arr.length - 1)) * (w - 68);
-            const y = cy - v * (rowH * 0.42);
-            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        });
-        offset = (offset + 2) % eeg.times_s.length;
-      }
+      const names = Object.keys(eeg.channels), rowH = h / names.length;
+      names.forEach(function (name, idx) {
+        const arr = eeg.channels[name], cy = rowH * idx + rowH / 2;
+        ctx.fillStyle = "#93a4d4";
+        ctx.font = "12px monospace";
+        ctx.fillText(name, 10, cy + 4);
+        ctx.strokeStyle = "#4cc9f0";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (let i = 0; i < arr.length; i++) {
+          const v = Math.max(-1, Math.min(1, arr[(i + offset) % arr.length] / 120));
+          const x = 56 + (i / (arr.length - 1)) * (w - 68);
+          const y = cy - v * (rowH * 0.42);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      });
+      offset = (offset + 2) % eeg.times_s.length;
       requestAnimationFrame(draw);
     }
+
+    const form = document.getElementById("uploadForm");
+    const send = document.getElementById("send");
+    const message = document.getElementById("message");
+    const map = document.getElementById("map");
+
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const data = new FormData(form);  // pole "file", tak jak w Pythonie
+      const file = data.get("file");
+      if (file.size > 20 * 1024 * 1024) {
+        message.textContent = "Plik jest większy niż 20 MB.";
+        return;
+      }
+      send.disabled = true;
+      map.hidden = true;
+      message.textContent = "Analizuję...";
+      try {
+        const band = document.getElementById("band").value;
+        const res = await fetch("/api/topomap?band=" + encodeURIComponent(band), { method: "POST", body: data });
+        if (!res.ok) {
+          const err = await res.json().catch(function () { return {}; });
+          throw new Error(typeof err.detail === "string" ? err.detail : "Błąd serwera " + res.status);
+        }
+        if (map.src) URL.revokeObjectURL(map.src);
+        map.src = URL.createObjectURL(await res.blob());
+        map.hidden = false;
+        message.textContent = "Gotowe. To wizualizacja, nie narzędzie diagnostyczne.";
+      } catch (e) {
+        message.textContent = e.message;
+      } finally {
+        send.disabled = false;
+      }
+    });
+
     init();
   </script>
 </body>
