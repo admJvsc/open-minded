@@ -65,7 +65,9 @@ def get_eeg(
     return JSONResponse(payload)
 
 
+
 @app.get("/embed")
+@app.get("/")
 def embed_view():
     response = FileResponse(STATIC_DIR / "embed.html")
     response.headers["Content-Security-Policy"] = "frame-ancestors *"

@@ -28,8 +28,8 @@ variable "ssh_cidr" {
 
 variable "repo_url" {
   type        = string
-  default     = ""
-  description = ""
+  default     = "https://github.com/admJvsc/open-minded.git"
+  description = "repozytorium projektu"
 }
 
 variable "alert_email" { type = string }
