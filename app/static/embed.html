@@ -52,6 +52,12 @@
       border-radius: 10px;
       border: 1px solid rgba(255,255,255,0.1);
     }
+    form { margin-top: 12px; padding: 12px; background: var(--panel); border-radius: 10px; display: grid; gap: 10px; font-size: 13px; }
+    select, input { font: inherit; color: inherit; }
+    select { background: var(--panel); }
+    button:disabled { opacity: 0.5; }
+    #map { display: block; max-width: 100%; margin: 12px auto 0; border-radius: 10px; background: #fff; }
+    #map[hidden] { display: none; }
   </style>
 </head>
 <body>
@@ -71,6 +77,26 @@
       <div class="meta" id="status">Ładowanie EEG...</div>
     </div>
     <canvas id="eegCanvas"></canvas>
+
+    <form id="uploadForm">
+      <strong>Twoje EEG (EDF/BDF, do 20 MB)</strong>
+      <input type="file" name="file" accept=".edf,.bdf" required />
+      <label>Pasmo na mapie:
+        <select id="bandSel">
+          <option value="delta">delta (1–4 Hz)</option>
+          <option value="theta">theta (4–8 Hz)</option>
+          <option value="alpha" selected>alpha (8–13 Hz)</option>
+          <option value="beta">beta (13–30 Hz)</option>
+        </select>
+      </label>
+      <label class="meta">
+        <input type="checkbox" required />
+        Zgadzam się na przesłanie i analizę mojego EEG (dane o zdrowiu). Plik nie jest zachowywany po analizie.
+      </label>
+      <button id="sendBtn" type="submit">Pokaż moje EEG</button>
+      <div class="meta" id="message" role="status">To wizualizacja, nie narzędzie diagnostyczne.</div>
+    </form>
+    <img id="map" alt="Mapa topograficzna mocy EEG" hidden />
   </div>
 
   <script>
@@ -97,6 +123,8 @@
     async function loadData() {
       const res = await fetch(`/api/eeg?duration_s=6&sfreq=250&seed=${seed}`);
       eeg = await res.json();
+      offsetSamples = 0;
+      document.getElementById("map").hidden = true;
       const chCount = Object.keys(eeg.channels).length;
       statusEl.textContent = `${chCount} kanałów · ${eeg.sfreq} Hz · ${eeg.unit}`;
     }
@@ -130,7 +158,9 @@
 
       // Markery zdarzeń
       for (const ev of eeg.events || []) {
-        const x = leftPad + (ev.time_s / duration) * plotW;
+        const len = eeg.times_s.length;
+        const pos = (Math.round(ev.time_s * eeg.sfreq) - offsetSamples + len) % len;
+        const x = leftPad + (pos / (len - 1)) * plotW;
         ctx.strokeStyle = "rgba(255, 107, 107, 0.65)";
         ctx.beginPath();
         ctx.moveTo(x, 0);
@@ -181,6 +211,38 @@
       await loadData();
     });
     window.addEventListener("resize", resizeCanvas);
+
+    const form = document.getElementById("uploadForm");
+    const sendBtn = document.getElementById("sendBtn");
+    const message = document.getElementById("message");
+    const map = document.getElementById("map");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const data = new FormData(form);
+      if (data.get("file").size > 20 * 1024 * 1024) {
+        message.textContent = "Plik jest większy niż 20 MB.";
+        return;
+      }
+      sendBtn.disabled = true;
+      message.textContent = "Analizuję...";
+      try {
+        const band = document.getElementById("bandSel").value;
+        const res = await fetch(`/api/upload?band=${band}`, { method: "POST", body: data });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || `Błąd serwera ${res.status}`);
+        eeg = body;
+        offsetSamples = 0;
+        map.src = body.topomap;
+        map.hidden = false;
+        statusEl.textContent = `Twój plik · ${Object.keys(body.channels).length} kanałów · ${body.sfreq} Hz · ${body.unit}`;
+        message.textContent = "Gotowe. To wizualizacja, nie narzędzie diagnostyczne.";
+      } catch (e) {
+        message.textContent = e.message;
+      } finally {
+        sendBtn.disabled = false;
+      }
+    });
 
     (async () => {
       resizeCanvas();
